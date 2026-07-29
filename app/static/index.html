@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ResNet18 у контейнері — MLOps Тема 3</title>
+<style>
+  /* Усе інлайном і без жодного CDN: сторінка має відкриватись навіть на
+     фільтрованому Wi-Fi аудиторії, де /docs (Swagger) не завантажиться. */
+  :root {
+    --bg: #f6f7f9; --card: #fff; --fg: #16181d; --muted: #6b7280;
+    --line: #e3e6ea; --accent: #2b6cb0; --accent-soft: #e8f0fa;
+    --ok: #15803d; --err: #b42318;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a; --card: #1c1f25; --fg: #e8eaed; --muted: #9aa1ab;
+      --line: #2b2f37; --accent: #6ea8e8; --accent-soft: #22303f;
+      --ok: #4ade80; --err: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 2rem 1rem; background: var(--bg); color: var(--fg);
+    font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  .wrap { max-width: 720px; margin: 0 auto; }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+  .sub { color: var(--muted); margin: 0 0 1.5rem; font-size: .93rem; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 1.25rem; margin-bottom: 1rem;
+  }
+  #drop {
+    border: 2px dashed var(--line); border-radius: 12px; padding: 2.5rem 1rem;
+    text-align: center; cursor: pointer; transition: .15s; background: var(--card);
+  }
+  #drop:hover, #drop.over { border-color: var(--accent); background: var(--accent-soft); }
+  #drop p { margin: .35rem 0; }
+  .hint { color: var(--muted); font-size: .87rem; }
+  .row { display: flex; gap: .6rem; flex-wrap: wrap; margin-top: .9rem; justify-content: center; }
+  button {
+    font: inherit; font-size: .92rem; padding: .5rem 1rem; border-radius: 8px;
+    border: 1px solid var(--line); background: var(--card); color: var(--fg); cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  #preview { max-width: 100%; max-height: 260px; border-radius: 8px; display: block; margin: 0 auto 1rem; }
+  .pred { margin-bottom: .8rem; }
+  .pred-top { display: flex; justify-content: space-between; gap: 1rem; font-size: .95rem; }
+  .pred-top b { font-weight: 600; }
+  .bar { height: 8px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: .3rem; }
+  .bar span { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
+  .meta {
+    display: flex; gap: 1rem; flex-wrap: wrap; margin-top: 1rem; padding-top: .9rem;
+    border-top: 1px solid var(--line); color: var(--muted); font-size: .82rem;
+  }
+  .meta code { color: var(--fg); }
+  .err { color: var(--err); }
+  .ok { color: var(--ok); }
+  pre {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+    padding: .75rem; overflow-x: auto; font-size: .82rem; margin: .5rem 0 0;
+  }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>ResNet18 у контейнері</h1>
+  <p class="sub">MLOps CI/CD 2.0 · Тема 3 — Контейнеризація ML-моделей</p>
+
+  <div id="drop">
+    <p><b>Перетягніть зображення сюди</b></p>
+    <p class="hint">або натисніть, щоб обрати файл (JPEG / PNG, до 10 МБ)</p>
+    <div class="row">
+      <button class="primary" id="pick" type="button">Обрати файл</button>
+      <button id="sample" type="button">Спробувати зразок</button>
+    </div>
+  </div>
+  <input type="file" id="file" accept="image/*" hidden>
+
+  <div class="card" id="result" style="display:none"></div>
+
+  <div class="card">
+    <b>Те саме з термінала</b>
+    <pre id="curl">curl -F "file=@photo.jpg" .../predict</pre>
+    <p class="hint" style="margin:.6rem 0 0">
+      Ще є <a href="/docs">/docs</a> (Swagger UI, потребує доступу до інтернету)
+      та <a href="/health">/health</a>.
+    </p>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const drop = $('drop'), fileInput = $('file'), result = $('result');
+
+$('curl').textContent = `curl -F "file=@photo.jpg" ${location.origin}/predict`;
+
+$('pick').onclick = (e) => { e.stopPropagation(); fileInput.click(); };
+drop.onclick = () => fileInput.click();
+fileInput.onchange = () => fileInput.files[0] && send(fileInput.files[0]);
+
+$('sample').onclick = async (e) => {
+  e.stopPropagation();
+  const blob = await (await fetch('/static/sample.jpg')).blob();
+  send(new File([blob], 'sample.jpg', { type: 'image/jpeg' }));
+};
+
+['dragenter', 'dragover'].forEach(ev =>
+  drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(ev =>
+  drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => {
+  const f = e.dataTransfer.files[0];
+  if (f) send(f);
+});
+
+async function send(file) {
+  result.style.display = 'block';
+  result.innerHTML = '<p class="hint">Розпізнаю…</p>';
+
+  const body = new FormData();
+  body.append('file', file);
+
+  try {
+    const response = await fetch('/predict', { method: 'POST', body });
+    const data = await response.json();
+
+    if (!response.ok) {
+      result.innerHTML = `<p class="err"><b>Помилка ${response.status}</b> — ${data.detail || 'невідома'}</p>`;
+      return;
+    }
+    render(file, data);
+  } catch (err) {
+    result.innerHTML = `<p class="err"><b>Сервіс недоступний</b> — ${err.message}</p>`;
+  }
+}
+
+function render(file, data) {
+  const preds = data.predictions.map(p => `
+    <div class="pred">
+      <div class="pred-top"><b>${escapeHtml(p.label)}</b><span>${(p.probability * 100).toFixed(1)}%</span></div>
+      <div class="bar"><span style="width:${(p.probability * 100).toFixed(1)}%"></span></div>
+    </div>`).join('');
+
+  result.innerHTML = `
+    <img id="preview" alt="Завантажене зображення">
+    ${preds}
+    <div class="meta">
+      <span>кеш: <code class="${data.cached ? 'ok' : ''}">${data.cached ? 'так' : 'ні'}</code></span>
+      <span>затримка: <code>${data.latency_ms} мс</code></span>
+      <span>відповів контейнер: <code>${escapeHtml(data.served_by)}</code></span>
+    </div>`;
+
+  $('preview').src = URL.createObjectURL(file);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+</script>
+</body>
+</html>

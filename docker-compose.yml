@@ -1,0 +1,50 @@
+# Локальний стек (слайди 47-52). Це «крок 0» перед AWS: те саме, що поїде
+# на Fargate, але піднімається однією командою на ноутбуці.
+#
+#     make local     # підняти
+#     make local-down
+#
+# Два сервіси в спільній мережі, яку Compose створює сам. model-api звертається
+# до Redis просто на імʼя `redis` — вбудований DNS Compose резолвить його в IP
+# контейнера. Саме про це слайд 48.
+
+services:
+  model-api:
+    build:
+      context: ./app
+      # Той самий образ, що їде в ECR. Стадія `test` навмисно не збирається:
+      # для неї є окрема ціль `make test`.
+      target: runtime
+    image: goit-mlops06-resnet18:local
+    ports:
+      - "8000:8000"
+    environment:
+      # Є REDIS_URL -> кеш у Redis. Немає (як на Fargate) -> кеш у памʼяті.
+      # Сервіс мусить працювати в обох випадках, тому змінна тут не обовʼязкова.
+      REDIS_URL: redis://redis:6379/0
+      MAX_UPLOAD_BYTES: "10485760"
+      TOP_K: "3"
+    depends_on:
+      redis:
+        # Не просто «стартував», а «пройшов health check» — інакше model-api
+        # може спробувати підключитись до ще не готового Redis (слайд 50).
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      # Запас на завантаження torch + моделі при холодному старті.
+      start_period: 90s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # Порт назовні НЕ публікуємо: Redis потрібен лише model-api всередині
+    # мережі Compose. Менше відкритих портів — менша поверхня атаки.
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped

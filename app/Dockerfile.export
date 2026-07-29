@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1
+#
+# Образ для ЕКСПОРТУ моделі (`make model`). У продакшн не їде.
+#
+# Навіщо окремий образ, а не «просто запустити скрипт локально»:
+#   * гарантує ту саму версію torch, що й у рантайм-образі — інакше можна
+#     впіймати `PytorchStreamReader failed` при завантаженні .pt;
+#   * не вимагає від студента налаштованого локального Python з torch;
+#   * збирається під НАТИВНУ архітектуру хоста, тож жодної емуляції.
+#
+# TorchScript-архів архітектурно незалежний: .pt, зроблений на arm64,
+# без проблем вантажиться на x86_64-Fargate.
+
+FROM python:3.12-slim
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_ROOT_USER_ACTION=ignore \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+COPY requirements-export.txt .
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install -r requirements-export.txt
+
+# Кеш завантажених ваг ImageNet — щоб повторний `make model` не качав їх знову.
+# chmod 777 потрібен, бо контейнер запускається від UID хоста (`--user`),
+# інакше згенеровані файли на Linux належали б root.
+ENV TORCH_HOME=/cache/torch
+RUN mkdir -p /cache/torch && chmod 777 /cache/torch
+
+COPY export_model.py .
+
+CMD ["python", "export_model.py"]

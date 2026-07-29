@@ -1,0 +1,23 @@
+# Terraform — локальний стан і кеш провайдерів
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Артефакт моделі — 45 МБ, генерується через `make model`.
+# Список класів (imagenet_classes.txt) НЕ ігноруємо: він маленький і має
+# бути зафіксований разом з кодом, щоб мітки не розʼїхались з вагами.
+app/model/*.pt
+
+# Секрети
+.env
+
+# macOS
+.DS_Store

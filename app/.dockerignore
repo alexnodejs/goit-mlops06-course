@@ -1,0 +1,11 @@
+# Що НЕ потрапляє в build context.
+#
+# Важливо: model/*.pt тут НЕМАЄ — модель мусить потрапити в образ.
+# tests/ теж лишаємо: вони потрібні стадії `test` у Dockerfile.
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.DS_Store

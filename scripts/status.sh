@@ -48,4 +48,48 @@ else
 fi
 
 echo ""
-echo "Порожньо всюди -> ви нічого не платите. Інакше: make down"
+echo "── Пайплайн дотренування (у спокої майже безкоштовний) ───────"
+
+echo ""
+echo "S3-бакет даних і реєстру:"
+BUCKETS=$("${AWS[@]}" s3api list-buckets \
+  --query "Buckets[?starts_with(Name, '$PROJECT-pipeline')].Name" --output text 2>/dev/null || true)
+if [ -n "$BUCKETS" ]; then
+  for b in $BUCKETS; do
+    objects=$("${AWS[@]}" s3 ls "s3://$b" --recursive --summarize 2>/dev/null | grep "Total Objects" | awk '{print $3}' || echo "?")
+    echo "  $b ($objects обʼєктів)"
+  done
+else
+  echo "  —"
+fi
+
+echo ""
+echo "Step Functions:"
+SM=$("${AWS[@]}" stepfunctions list-state-machines \
+  --query "stateMachines[?starts_with(name, '$PROJECT-pipeline')].[name]" --output text 2>/dev/null || true)
+if [ -n "$SM" ]; then
+  for m in $SM; do
+    arn=$("${AWS[@]}" stepfunctions list-state-machines --query "stateMachines[?name=='$m'].stateMachineArn" --output text)
+    running=$("${AWS[@]}" stepfunctions list-executions --state-machine-arn "$arn" \
+      --status-filter RUNNING --query 'length(executions)' --output text 2>/dev/null || echo 0)
+    echo "  $m (виконань зараз: $running)"
+  done
+else
+  echo "  —"
+fi
+
+echo ""
+echo "Тренувальні таски (тарифікуються, лише поки працюють):"
+TASKS=$("${AWS[@]}" ecs list-tasks --cluster "$PROJECT-pipeline-cluster" \
+  --desired-status RUNNING --query 'length(taskArns)' --output text 2>/dev/null || echo 0)
+echo "  $TASKS"
+
+cat <<'NOTE'
+
+Що обовʼязково гасити:
+  make down            стек Теми 3 (ALB + Fargate) ≈ $0.10/год  ← ЦЕ
+  make down-pipeline   пайплайн ≈ $0.05/місяць у спокої — необовʼязково
+
+Керована правила StepFunctionsGetEventsForECSTaskRule лишається після destroy.
+Її створює AWS для інтеграції .sync, вона безкоштовна — це нормально.
+NOTE

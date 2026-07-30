@@ -45,6 +45,32 @@ resource "aws_iam_role" "task" {
   assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
 }
 
+# Доступ до реєстру моделей (стек Теми 10), щоб сервіс міг підхопити
+# дотреновану модель без перезбірки образу.
+#
+# Імʼя бакета детерміноване, тож права можна видати наперед — навіть якщо
+# стек Теми 10 ще не піднято. Бакета немає → застосунок отримає помилку,
+# впіймає її й лишиться на моделі з образу. Це дешевше, ніж повʼязувати
+# два модулі data source-ом.
+locals {
+  registry_bucket = "goit-mlops06-pipeline-${data.aws_caller_identity.current.account_id}"
+}
+
+data "aws_iam_policy_document" "registry_read" {
+  statement {
+    # ТІЛЬКИ читання і ТІЛЬКИ models/. Інференс не має права нічого
+    # промоутити — це робота окремої ролі в пайплайні (Тема 12).
+    actions   = ["s3:GetObject"]
+    resources = ["arn:aws:s3:::${local.registry_bucket}/models/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "registry_read" {
+  name   = "${var.project}-registry-read"
+  role   = aws_iam_role.task.id
+  policy = data.aws_iam_policy_document.registry_read.json
+}
+
 # Дозволи для ECS Exec (`make shell`). У Fargate немає SSH і немає хоста,
 # куди можна зайти, — потрапити всередину таски можна лише через SSM-канал,
 # і саме ці чотири дії його відкривають.
@@ -130,6 +156,18 @@ resource "aws_ecs_task_definition" "app" {
         { name = "MAX_UPLOAD_BYTES", value = "10485760" },
         # torch рахує кількість потоків по CPU хоста, а не по квоті таски.
         { name = "OMP_NUM_THREADS", value = "1" },
+
+        # Реєстр моделей. Сервіс спробує взяти звідси модель на старті;
+        # якщо не вийде — лишиться на вшитій в образ.
+        { name = "REGISTRY_BUCKET", value = local.registry_bucket },
+        { name = "MODEL_POINTER", value = "models/current.json" },
+
+        # Fargate не віддає AWS_REGION і не має IMDS — без цього boto3
+        # падає з NoRegionError. Остання змінна ще й прибирає зайву
+        # секундну паузу на спробу достукатись до метаданих інстанса.
+        { name = "AWS_REGION", value = var.aws_region },
+        { name = "AWS_DEFAULT_REGION", value = var.aws_region },
+        { name = "AWS_EC2_METADATA_DISABLED", value = "true" },
       ]
 
       # ECS НЕ використовує HEALTHCHECK з Dockerfile — його треба описати тут.
@@ -190,11 +228,16 @@ resource "aws_ecs_service" "app" {
   # би таску просто посеред завантаження образу — і так по колу, вічно.
   health_check_grace_period_seconds = 180
 
-  # desired_count = 1 і 0% мінімуму: під час оновлення стару таску спочатку
-  # гасять, потім піднімають нову. Це дає коротку паузу, зате не подвоює
-  # рахунок. Для продакшну робили б навпаки.
-  deployment_minimum_healthy_percent = 0
-  deployment_maximum_percent         = 100
+  # Розгортання без простою: спочатку піднімається нова таска, і лише коли
+  # вона стала здоровою — гаситься стара.
+  #
+  # Спочатку тут було 0/100 (спершу погасити, потім підняти) заради економії.
+  # Але з появою автоматичного дотренування сервіс перезапускається під час
+  # демонстрації промоції моделі — і при 0/100 сайт віддавав би 502 близько
+  # півтори хвилини саме тоді, коли на нього дивляться. Зайва таска на три
+  # хвилини коштує $0.002.
+  deployment_minimum_healthy_percent = 100
+  deployment_maximum_percent         = 200
 
   # Якщо новий образ не піднімається — ECS сам відкотиться замість того,
   # щоб висіти в невдалому деплої, поки не закінчиться таймаут.

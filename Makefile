@@ -19,8 +19,12 @@ AWS_REGION  ?= eu-central-1
 AWS_ACCOUNT ?=
 PROJECT     := goit-mlops06
 TF_DIR      := terraform-ecs-alb
+PIPE_DIR    := terraform-sfn-pipeline
+PIPE_PROJECT:= $(PROJECT)-pipeline
 APP_DIR     := app
+TRAIN_DIR   := training
 IMAGE       := $(PROJECT)-resnet18
+TRAINER     := $(PROJECT)-trainer
 
 # Архітектуру визначаємо за хостом, а не прибиваємо цвяхами.
 # На Apple Silicon це дає ARM64-Fargate: збірка без емуляції, на 20% дешевше,
@@ -40,12 +44,16 @@ TF_VARS := -var=aws_profile=$(AWS_PROFILE) -var=aws_region=$(AWS_REGION) \
 
 export AWS_PROFILE AWS_REGION AWS_ACCOUNT PROJECT TF_DIR APP_DIR IMAGE
 export DOCKER_PLATFORM TF_CPU_ARCH
+export PIPE_DIR PIPE_PROJECT TRAIN_DIR TRAINER
 
-# Кількість копій сервісу для `make scale`.
+# Кількість копій сервісу для `make scale`; номер батча для `make batch`.
 N ?= 2
+# Батчі для локальної репетиції тренування.
+BATCHES ?= batch-1
 
 .PHONY: help model build test local local-down compare compare-build \
-        up down scale url status logs shell build-amd64 fmt clean
+        up down scale url status logs shell build-amd64 fmt clean \
+        train-local up-pipeline down-pipeline seed batch watch-pipeline logs-trainer
 
 help: ## Показати цю довідку
 	@echo "MLOps Тема 3 — ML-модель у контейнері на AWS"
@@ -68,10 +76,11 @@ build: ## Крок 2. Зібрати продакшн-образ локальн�
 test: build ## Крок 3. Юніт-тести + димовий тест образу + перевірка Terraform
 	docker build --platform $(DOCKER_PLATFORM) --target test -f $(APP_DIR)/Dockerfile -t $(IMAGE):test $(APP_DIR)
 	bash scripts/smoke.sh $(IMAGE):local
-	terraform -chdir=$(TF_DIR) fmt -check -recursive
-	terraform -chdir=$(TF_DIR) init -backend=false -input=false >/dev/null
-	terraform -chdir=$(TF_DIR) validate
+	bash scripts/tf-check.sh
 	@echo "✓ тести, образ і Terraform у порядку"
+
+train-local: ## Репетиція тренування офлайн: make train-local BATCHES=batch-1,batch-2
+	bash scripts/train-local.sh "$(BATCHES)"
 
 local: ## Крок 4. Підняти локальний стек (model-api + redis) на :8000
 	bash scripts/local.sh
@@ -111,6 +120,29 @@ status: ## Що зараз запущено і коштує грошей
 
 logs: ## Логи контейнера з CloudWatch (Ctrl-C щоб вийти)
 	aws logs tail /ecs/$(PROJECT) --follow --profile $(AWS_PROFILE) --region $(AWS_REGION)
+
+# ────────────────────── Пайплайн дотренування (Тема 10) ─────────────────────
+
+up-pipeline: ## Розгорнути пайплайн: S3, тренер, Lambda, Step Functions
+	bash scripts/guard-pipeline.sh
+	terraform -chdir=$(PIPE_DIR) init -input=false
+	terraform -chdir=$(PIPE_DIR) apply -auto-approve $(TF_VARS)
+	@bash scripts/after-up-pipeline.sh
+
+down-pipeline: ## Знести пайплайн (працює навіть якщо стек Теми 3 уже знесено)
+	bash scripts/down-pipeline.sh
+
+seed: ## Залити заморожений holdout у S3 (робиться один раз)
+	bash scripts/seed.sh
+
+batch: ## Завантажити батч і запустити пайплайн: make batch N=1
+	bash scripts/batch.sh $(N)
+
+watch-pipeline: ## Стежити за поточним виконанням Step Functions
+	bash scripts/watch-pipeline.sh
+
+logs-trainer: ## Логи тренувальної таски з CloudWatch
+	aws logs tail /ecs/$(PIPE_PROJECT)-trainer --follow --profile $(AWS_PROFILE) --region $(AWS_REGION)
 
 shell: ## Зайти в живий контейнер на Fargate (потрібен session-manager-plugin)
 	bash scripts/shell.sh

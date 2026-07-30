@@ -1,0 +1,9 @@
+# Локальні файли Terraform. .terraform.lock.hcl навпаки КОМІТИМО.
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+crash.log
+
+# Zip-архіви Lambda, які збирає data.archive_file під час apply.
+.build/

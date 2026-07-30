@@ -1,0 +1,199 @@
+{
+  "Comment": "ETL + дотренування ResNet18 за подією про новий батч у S3",
+  "StartAt": "ValidateBatch",
+  "States": {
+
+    "ValidateBatch": {
+      "Type": "Task",
+      "Resource": "${validate_arn}",
+      "Comment": "Найдешевший крок. Відсіює биті архіви, zip-slip і zip-bomb до того, як ми піднімемо Fargate.",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "BatchRejected" }
+      ],
+      "Next": "ETL"
+    },
+
+    "ETL": {
+      "Type": "Task",
+      "Resource": "${etl_arn}",
+      "Comment": "Extract-Transform-Load: розпакувати, відсіяти дублікати, зібрати маніфест прогону.",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "BatchRejected" }
+      ],
+      "Next": "PlanTraining"
+    },
+
+    "PlanTraining": {
+      "Type": "Pass",
+      "Comment": "Складає вхід для Map. Список learning rate приходить із Terraform.",
+      "Parameters": {
+        "bucket.$": "$.bucket",
+        "run_id.$": "$.run_id",
+        "manifest_key.$": "$.manifest_key",
+        "train_images.$": "$.train_images",
+        "learning_rates": ${learning_rates}
+      },
+      "Next": "TrainCandidates"
+    },
+
+    "TrainCandidates": {
+      "Type": "Map",
+      "Comment": "Fan-out по гіперпараметрах: кожен learning rate тренується окремою Fargate-таскою, паралельно. Час той самий, що й для однієї.",
+      "ItemsPath": "$.learning_rates",
+      "MaxConcurrency": ${max_concurrency},
+      "ItemSelector": {
+        "lr.$": "States.JsonToString($$.Map.Item.Value)",
+        "bucket.$": "$.bucket",
+        "run_id.$": "$.run_id",
+        "manifest_key.$": "$.manifest_key"
+      },
+      "ItemProcessor": {
+        "ProcessorConfig": { "Mode": "INLINE" },
+        "StartAt": "Train",
+        "States": {
+          "Train": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::ecs:runTask.sync",
+            "Comment": ".sync означає: чекати, поки таска завершиться. Її stdout НЕ повертається — тренер пише metrics.json у S3, і їх читає Evaluate.",
+            "Parameters": {
+              "Cluster": "${cluster_arn}",
+              "TaskDefinition": "${task_definition_arn}",
+              "LaunchType": "FARGATE",
+              "PropagateTags": "TASK_DEFINITION",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "Subnets": ${subnets},
+                  "SecurityGroups": ["${security_group}"],
+                  "AssignPublicIp": "ENABLED"
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {
+                    "Name": "${container_name}",
+                    "Environment": [
+                      { "Name": "BUCKET", "Value.$": "$.bucket" },
+                      { "Name": "MANIFEST_KEY", "Value.$": "$.manifest_key" },
+                      { "Name": "LEARNING_RATE", "Value.$": "$.lr" },
+                      {
+                        "Name": "OUTPUT_PREFIX",
+                        "Value.$": "States.Format('runs/{}/candidates/lr-{}', $.run_id, $.lr)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "Retry": [
+              {
+                "ErrorEquals": ["ECS.AmazonECSException", "ECS.InvalidParameterException"],
+                "IntervalSeconds": 15,
+                "MaxAttempts": 2,
+                "BackoffRate": 2.0
+              }
+            ],
+            "TimeoutSeconds": 1800,
+            "ResultPath": null,
+            "End": true
+          }
+        }
+      },
+      "ResultPath": null,
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "TrainingFailed" }
+      ],
+      "Next": "Evaluate"
+    },
+
+    "Evaluate": {
+      "Type": "Task",
+      "Resource": "${evaluate_arn}",
+      "Comment": "Читає metrics.json кандидатів, обирає найкращого і застосовує три критерії промоції.",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "PromoteOrReject"
+    },
+
+    "PromoteOrReject": {
+      "Type": "Choice",
+      "Comment": "Default обовʼязковий: без нього неспівпадіння дає States.NoChoiceMatched.",
+      "Choices": [
+        { "Variable": "$.promote", "BooleanEquals": true, "Next": "Promote" }
+      ],
+      "Default": "ModelRejected"
+    },
+
+    "Promote": {
+      "Type": "Task",
+      "Resource": "${promote_arn}",
+      "Comment": "Копіює кандидата в незмінний models/<версія>/ і оновлює вказівник умовним записом.",
+      "ResultPath": "$.promoted",
+      "Next": "Deploy"
+    },
+
+    "Deploy": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:ecs:updateService",
+      "Comment": "Прямий виклик AWS API без Lambda. Catch — бо стек Теми 3 може бути не піднятий, і це не привід валити весь прогін.",
+      "Parameters": {
+        "Cluster": "${inference_cluster}",
+        "Service": "${inference_service}",
+        "ForceNewDeployment": true
+      },
+      "ResultPath": null,
+      "Catch": [
+        { "ErrorEquals": ["States.ALL"], "ResultPath": "$.deployError", "Next": "DeploySkipped" }
+      ],
+      "Next": "Promoted"
+    },
+
+    "Promoted": {
+      "Type": "Succeed",
+      "Comment": "Модель у реєстрі, сервіс перезапускається і підхопить її на старті."
+    },
+
+    "DeploySkipped": {
+      "Type": "Succeed",
+      "Comment": "Модель промоутована, але інференс-сервіс не знайдено. Підніміть стек Теми 3 (make up) — він підхопить модель сам."
+    },
+
+    "ModelRejected": {
+      "Type": "Succeed",
+      "Comment": "Quality gate не пропустив модель. Причина з числами — у полі reason. Прод не змінився."
+    },
+
+    "BatchRejected": {
+      "Type": "Fail",
+      "Error": "BatchRejected",
+      "Cause": "Архів не пройшов перевірку або ETL впав. Дивіться деталі кроку."
+    },
+
+    "TrainingFailed": {
+      "Type": "Fail",
+      "Error": "TrainingFailed",
+      "Cause": "Тренувальна таска завершилась з помилкою. Логи: make logs-trainer"
+    }
+  }
+}

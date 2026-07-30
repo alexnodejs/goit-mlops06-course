@@ -4,6 +4,8 @@
 #
 # default_tags вішає теги на КОЖЕН ресурс модуля — так потім легко знайти
 # й порахувати все, що створив цей урок (make status).
+data "aws_caller_identity" "current" {}
+
 provider "aws" {
   profile = var.aws_profile
   region  = var.aws_region
